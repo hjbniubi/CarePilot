@@ -14,6 +14,7 @@ ChromaDB 在这里的角色：
 import asyncio
 import hashlib
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 import chromadb
@@ -25,9 +26,9 @@ class KnowledgeBase:
     """
     基于 ChromaDB 的 RAG 知识库。
 
-    ChromaDB 内置了 Embedding 模型（all-MiniLM-L6-v2），
+    ChromaDB 默认模型是英文的 all-MiniLM-L6-v2。中文场景下需要通过
+    EMBEDDING_BACKEND=zh 注入中文模型（见 mcp/embeddings.py），否则检索基本失效。
     调用 add() 时自动生成向量，query() 时自动做语义匹配。
-    不需要额外调用 Anthropic Embeddings API。
     """
 
     COLLECTION_NAME = "knowledge_base"
@@ -37,6 +38,9 @@ class KnowledgeBase:
         chroma_host: str = "localhost",
         chroma_port: int = 8000,
         chroma_path: str = "./data/chroma",
+        embedding_function: Optional[Any] = None,
+        collection_name: Optional[str] = None,
+        load_defaults: bool = True,
     ):
         # 优先连接独立 ChromaDB 服务（服务端内置 embedding 模型，客户端无需下载）
         self._use_server = False
@@ -57,15 +61,27 @@ class KnowledgeBase:
                 settings=chromadb.Settings(anonymized_telemetry=False),
             )
 
-        # 使用服务端时不传 embedding_function，让服务端处理
-        # 本地模式时也不传，使用 ChromaDB 默认的（会触发模型下载）
+        backend = os.getenv("EMBEDDING_BACKEND", "default").strip().lower()
+        if embedding_function is None and backend == "zh":
+            from mcp.embeddings import make_zh_embedding
+
+            embedding_function = make_zh_embedding(
+                os.getenv("EMBEDDING_MODEL", "").strip() or None
+            )
+            logger.info(
+                "知识库 embedding: %s",
+                embedding_function.get_config()["model_name"],
+            )
+
+        name = collection_name or os.getenv("KB_COLLECTION", self.COLLECTION_NAME)
         self._collection = self._client.get_or_create_collection(
-            name=self.COLLECTION_NAME,
+            name=name,
+            embedding_function=embedding_function,
             metadata={"description": "CarePilot RAG 知识库"},
         )
 
         # 如果知识库为空，导入默认文档
-        if self._collection.count() == 0:
+        if load_defaults and self._collection.count() == 0:
             self._load_default_docs()
 
     # ── 文档管理 ──────────────────────────────────────────────────────────────

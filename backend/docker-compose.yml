@@ -8,7 +8,7 @@ services:
     image: redis:7-alpine
     container_name: carepilot-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-carepilot123}
     volumes:
       - redis-data:/data
@@ -26,7 +26,7 @@ services:
     image: chromadb/chroma:0.5.23
     container_name: carepilot-chromadb
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     environment:
       - IS_PERSISTENT=TRUE
       - PERSIST_DIRECTORY=/chroma/chroma
@@ -48,7 +48,7 @@ services:
     image: prom/prometheus:latest
     container_name: carepilot-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
@@ -56,6 +56,7 @@ services:
       - '--web.enable-lifecycle'
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/alerts:/etc/prometheus/alerts:ro
       - prometheus-data:/prometheus
     restart: unless-stopped
     networks:
@@ -75,7 +76,7 @@ services:
       target: production
     container_name: carepilot-app
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
@@ -84,6 +85,12 @@ services:
       - CHROMA_PERSIST_DIRECTORY=/app/data/chroma
       - EVAL_BASELINE_PATH=/app/data/eval/baseline.json
       - CAREPILOT_SKILLS_DIR=/app/skills
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://localhost}
+      - EMBEDDING_BACKEND=zh
+      - EMBEDDING_MODEL=BAAI/bge-small-zh-v1.5
+      # 必须与 collection 的向量维度匹配：knowledge_base_zh 配 zh，knowledge_base 配 default
+      - KB_COLLECTION=knowledge_base_zh
+      - HF_ENDPOINT=https://hf-mirror.com
     volumes:
       - ./data/chroma:/app/data/chroma
       - ./data/eval:/app/data/eval
@@ -109,7 +116,7 @@ services:
     image: nginx:alpine
     container_name: carepilot-nginx
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
     volumes:
       - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - nginx-logs:/var/log/nginx

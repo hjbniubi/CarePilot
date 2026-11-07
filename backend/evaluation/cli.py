@@ -288,7 +288,8 @@ def _build_eval_kb(corpus: Dict[str, str], embedding_function=None):
     from mcp.knowledge_base import KnowledgeBase
 
     eval_dir = os.getenv("CAREPILOT_EVAL_CHROMA", str(_ROOT / "data" / "chroma_eval"))
-    kb = KnowledgeBase(chroma_host="127.0.0.1", chroma_port=1, chroma_path=eval_dir)
+    kb = KnowledgeBase(chroma_host="127.0.0.1", chroma_port=1, chroma_path=eval_dir,
+                       load_defaults=False)
 
     name = "kb_eval"
     try:

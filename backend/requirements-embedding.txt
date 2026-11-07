@@ -1,0 +1,3 @@
+# 中文 Embedding 依赖（体积较大，与主依赖分开安装）
+# 仅 KnowledgeBase 在 EMBEDDING_BACKEND=zh 时需要；单元测试使用假 EF，不安装此文件。
+sentence-transformers>=3.0,<4

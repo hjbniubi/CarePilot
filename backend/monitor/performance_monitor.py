@@ -22,7 +22,15 @@ from enum import Enum
 from typing import Any, Deque, Dict, List, Optional
 
 import httpx
-from prometheus_client import Counter, Gauge, Histogram, start_http_server
+from prometheus_client import (
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    PlatformCollector,
+    ProcessCollector,
+    start_http_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +132,8 @@ class PerformanceMonitor:
         tool_manager,
         interval_s:       float = 10.0,
         webhook_url:      Optional[str] = None,
-        prometheus_port:  Optional[int] = None,   # None = 不启动
+        prometheus_port:  Optional[int] = None,   # None = 不额外暴露端口
+        registry:         Optional[CollectorRegistry] = None,
     ):
         self._orchestrator = orchestrator
         self._tool_manager = tool_manager
@@ -137,20 +146,43 @@ class PerformanceMonitor:
         self._active       = False
         self._task:        Optional[asyncio.Task] = None
 
-        # Prometheus 指标（可选）
+        # Prometheus 指标（始终注册，端口按需暴露）
+        self._registry = registry or CollectorRegistry()
         self._prom: Dict[str, Any] = {}
+        self._setup_prometheus()
         if prometheus_port:
-            self._setup_prometheus(prometheus_port)
+            start_http_server(prometheus_port, registry=self._registry)
+            logger.info(f"Prometheus 已启动: :{prometheus_port}")
 
-    def _setup_prometheus(self, port: int) -> None:
+    @property
+    def registry(self) -> CollectorRegistry:
+        return self._registry
+
+    def _setup_prometheus(self) -> None:
+        r = self._registry
+        ProcessCollector(registry=r)
+        PlatformCollector(registry=r)
         self._prom = {
-            "agent_success_rate": Gauge("agent_success_rate", "Agent 成功率", ["agent"]),
-            "agent_latency_ms":   Histogram("agent_latency_ms", "Agent 延迟", ["agent"]),
-            "tool_success_rate":  Gauge("tool_success_rate", "工具成功率", ["tool"]),
-            "requests_total":     Counter("requests_total", "总请求数"),
+            "agent_success_rate": Gauge(
+                "agent_success_rate", "Agent 成功率", ["agent"], registry=r),
+            "agent_latency_ms":   Histogram(
+                "agent_latency_ms", "单次 Agent 延迟(ms)", ["agent"],
+                buckets=(50, 100, 200, 500, 1000, 2000, 5000, 10000), registry=r),
+            "agent_avg_ms":       Gauge(
+                "agent_avg_ms", "Agent 平均延迟(ms)", ["agent"], registry=r),
+            "tool_success_rate":  Gauge(
+                "tool_success_rate", "工具成功率", ["tool"], registry=r),
+            "tool_avg_ms":        Gauge(
+                "tool_avg_ms", "工具平均延迟(ms)", ["tool"], registry=r),
+            "requests_total":     Counter(
+                "requests_total", "Agent 请求数", ["agent", "status"], registry=r),
         }
-        start_http_server(port)
-        logger.info(f"Prometheus 已启动: :{port}")
+
+    def record_request(self, agent: str, latency_ms: float, success: bool) -> None:
+        """记录单次 Agent 调用的次数与真实延迟（由 Orchestrator hook 触发）。"""
+        status = "success" if success else "error"
+        self._prom["requests_total"].labels(agent=agent, status=status).inc()
+        self._prom["agent_latency_ms"].labels(agent=agent).observe(latency_ms)
 
     # ── 生命周期 ──────────────────────────────────────────────────────────────
 
@@ -209,7 +241,7 @@ class PerformanceMonitor:
             # Prometheus
             if "agent_success_rate" in self._prom:
                 self._prom["agent_success_rate"].labels(agent=agent_key).set(sr)
-                self._prom["agent_latency_ms"].labels(agent=agent_key).observe(ms)
+                self._prom["agent_avg_ms"].labels(agent=agent_key).set(ms)
 
             routing_penalties[agent_key] = self._routing_penalty(sr, ms)
 
@@ -224,6 +256,7 @@ class PerformanceMonitor:
 
             if "tool_success_rate" in self._prom:
                 self._prom["tool_success_rate"].labels(tool=tool_name).set(sr)
+                self._prom["tool_avg_ms"].labels(tool=tool_name).set(ms)
 
             # 连续失败 → 生成具体建议
             if cf >= 3:

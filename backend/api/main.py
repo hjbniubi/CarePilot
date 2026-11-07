@@ -167,6 +167,7 @@ async def lifespan(app: FastAPI):
         webhook_url=os.getenv("ALERT_WEBHOOK_URL") or None,
         prometheus_port=prom_port,
     )
+    _orchestrator.set_metrics_hook(_monitor.record_request)
     await _monitor.start()
 
     # 评测器
@@ -196,9 +197,19 @@ app = FastAPI(
     docs_url="/docs",
 )
 
+_DEFAULT_CORS_ORIGINS = (
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "http://localhost:5174,http://localhost"
+)
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -434,7 +445,9 @@ async def list_recent_tool_traces(limit: int = 20):
 @app.get("/metrics")
 async def prometheus_metrics():
     """Prometheus 指标入口。"""
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    if _monitor is None:
+        raise HTTPException(503, "监控未启用")
+    return Response(generate_latest(_monitor.registry), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/search")

@@ -1,0 +1,28 @@
+groups:
+  - name: carepilot
+    rules:
+      - alert: AgentSuccessRateLow
+        expr: agent_success_rate < 0.9
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent {{ $labels.agent }} 成功率低于 90%"
+
+      - alert: AgentP95LatencyHigh
+        expr: histogram_quantile(0.95, sum by (agent) (rate(agent_latency_ms_bucket[5m]))) > 3000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent {{ $labels.agent }} P95 延迟超过 3s"
+
+      - alert: AgentErrorRateHigh
+        expr: |
+          sum by (agent) (rate(requests_total{status="error"}[5m]))
+            / sum by (agent) (rate(requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: error
+        annotations:
+          summary: "Agent {{ $labels.agent }} 错误率超过 5%"

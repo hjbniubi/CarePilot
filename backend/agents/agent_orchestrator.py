@@ -194,6 +194,9 @@ class BaseAgent:
         self._last_tools_used: List[str] = []
         self._last_tool_traces: List[Dict[str, Any]] = []
         self._shared_tools: Dict[str, AgentToolSpec] = {}
+        self._metrics_hook: Optional[Any] = None
+        # 指标身份，必须与 get_stats() 的 key 同源；裸实例（单测 / CLI）先用类型名。
+        self.metrics_key: str = self.agent_type.value
 
     def get_tools(self) -> Dict[str, AgentToolSpec]:
         """返回该角色真实可调用的工具白名单。"""
@@ -201,6 +204,21 @@ class BaseAgent:
 
     def set_shared_tools(self, tools: Optional[Dict[str, AgentToolSpec]]) -> None:
         self._shared_tools = dict(tools or {})
+
+    def set_metrics_hook(self, hook: Optional[Any]) -> None:
+        self._metrics_hook = hook
+
+    def bind_metrics_key(self, key: str) -> None:
+        """由编排器在装配 Agent 池时调用，避免指标 label 与实际统计 key 分叉。"""
+        self.metrics_key = key
+
+    def _report_metrics(self, ms: float, success: bool) -> None:
+        if self._metrics_hook is None:
+            return
+        try:
+            self._metrics_hook(self.metrics_key, ms, success)
+        except Exception as ex:
+            logger.warning(f"指标记录失败: {ex}")
 
     async def handle(self, req: Request) -> AgentResponse:
         t0 = time.monotonic()
@@ -212,6 +230,7 @@ class BaseAgent:
             ms = (time.monotonic() - t0) * 1000
             self.stats.success += 1
             self.stats.total_ms += ms
+            self._report_metrics(ms, success=True)
             escalate = self._needs_escalation(content)
             return AgentResponse(
                 agent_type=self.agent_type,
@@ -225,6 +244,7 @@ class BaseAgent:
         except Exception as ex:
             ms = (time.monotonic() - t0) * 1000
             self.stats.total_ms += ms
+            self._report_metrics(ms, success=False)
             logger.error(f"{self.agent_type.value} 处理失败: {ex}")
             return AgentResponse(
                 agent_type=self.agent_type,
@@ -548,6 +568,7 @@ class EscalationAgent(BaseAgent):
         ms = (time.monotonic() - t0) * 1000
         self.stats.success += 1
         self.stats.total_ms += ms
+        self._report_metrics(ms, success=True)
         return AgentResponse(
             agent_type=self.agent_type,
             content=content,
@@ -664,6 +685,7 @@ class AgentOrchestrator:
             AgentType.BILLING: [self._make_agent(BillingAgent, client, model, skill_manager)],
             AgentType.ESCALATION: [self._make_agent(EscalationAgent, client, model, skill_manager)],
         }
+        self._bind_metrics_keys()
         self.set_shared_tools(build_shared_rag_tools(rag_tool_manager))
 
     @staticmethod
@@ -697,6 +719,23 @@ class AgentOrchestrator:
         for agents in self._pool.values():
             for agent in agents:
                 agent.set_shared_tools(self._shared_tools)
+
+    def set_metrics_hook(self, hook: Optional[Any]) -> None:
+        """注入请求级指标回调，供 API 层接线到 Monitor。"""
+        for agents in self._pool.values():
+            for agent in agents:
+                agent.set_metrics_hook(hook)
+
+    @staticmethod
+    def _agent_key(agent_type: "AgentType", index: int) -> str:
+        """Agent 的唯一身份；get_stats()、路由惩罚、指标 label 都必须走这里。"""
+        return f"{agent_type.value}_{index}"
+
+    def _bind_metrics_keys(self) -> None:
+        """把池内每个实例的身份一次性绑定到 Agent，指标侧不再自己拼字符串。"""
+        for agent_type, agents in self._pool.items():
+            for index, agent in enumerate(agents):
+                agent.bind_metrics_key(self._agent_key(agent_type, index))
 
     async def recognize_intent(
         self,
@@ -1086,7 +1125,7 @@ class AgentOrchestrator:
         result = {}
         for agent_type, agents in self._pool.items():
             for i, agent in enumerate(agents):
-                key = f"{agent_type.value}_{i}"
+                key = self._agent_key(agent_type, i)
                 result[key] = {
                     "total":        agent.stats.total,
                     "success_rate": round(agent.stats.success_rate, 3),
@@ -1109,6 +1148,6 @@ class AgentOrchestrator:
         """
         for agent_type, agents in self._pool.items():
             for i, agent in enumerate(agents):
-                key = f"{agent_type.value}_{i}"
+                key = self._agent_key(agent_type, i)
                 penalty = penalties.get(key, 0.0)
                 agent.stats.monitor_penalty = min(max(penalty, 0.0), 0.9)
