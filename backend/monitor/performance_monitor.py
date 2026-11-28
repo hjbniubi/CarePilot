@@ -176,6 +176,10 @@ class PerformanceMonitor:
                 "tool_avg_ms", "工具平均延迟(ms)", ["tool"], registry=r),
             "requests_total":     Counter(
                 "requests_total", "Agent 请求数", ["agent", "status"], registry=r),
+            "llm_tokens_total":   Counter(
+                "carepilot_llm_tokens_total", "LLM Token 消耗", ["stage", "model", "direction"], registry=r),
+            "llm_cost_usd_total": Counter(
+                "carepilot_llm_cost_usd_total", "LLM 估算费用(USD)", ["stage", "model"], registry=r),
         }
 
     def record_request(self, agent: str, latency_ms: float, success: bool) -> None:
@@ -183,6 +187,26 @@ class PerformanceMonitor:
         status = "success" if success else "error"
         self._prom["requests_total"].labels(agent=agent, status=status).inc()
         self._prom["agent_latency_ms"].labels(agent=agent).observe(latency_ms)
+
+    def record_llm_usage(
+        self,
+        stage: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+    ) -> None:
+        """记录单次 LLM 调用的 Token 消耗与费用到 Prometheus。"""
+        if input_tokens > 0:
+            self._prom["llm_tokens_total"].labels(
+                stage=stage, model=model, direction="input"
+            ).inc(input_tokens)
+        if output_tokens > 0:
+            self._prom["llm_tokens_total"].labels(
+                stage=stage, model=model, direction="output"
+            ).inc(output_tokens)
+        if cost_usd > 0:
+            self._prom["llm_cost_usd_total"].labels(stage=stage, model=model).inc(cost_usd)
 
     # ── 生命周期 ──────────────────────────────────────────────────────────────
 
@@ -339,9 +363,12 @@ class PerformanceMonitor:
 
     def summary(self) -> Dict[str, Any]:
         """返回当前监控摘要，供 API 层暴露。"""
+        from core.llm_utils import get_llm_usage_summary
+
         return {
             "agent_stats":   self._orchestrator.get_stats(),
             "tool_stats":    self._tool_manager.get_stats(),
+            "token_usage":   get_llm_usage_summary(),
             "active_alerts": [asdict(a) for a in self._alerts if not a.resolved][-10:],
             "suggestions":   [
                 {"title": s.title, "action": s.action, "priority": s.priority}

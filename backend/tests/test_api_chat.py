@@ -92,3 +92,63 @@ def test_cors_whitelist_blocks_unknown_origin():
 
     permitted = client.get("/health", headers={"Origin": allowed})
     assert permitted.headers.get("access-control-allow-origin") == allowed
+
+
+class FakeIdempRedis:
+    def __init__(self):
+        self.store = {}
+
+    async def incr(self, key: str) -> int:
+        return 1
+
+    async def expire(self, key: str, ttl: int) -> bool:
+        return True
+
+    async def set(self, key: str, value: str, nx: bool = False, ex: int = 0):
+        if nx and key in self.store:
+            return False
+        self.store[key] = value
+        return True
+
+    async def get(self, key: str):
+        return self.store.get(key)
+
+    async def delete(self, key: str):
+        self.store.pop(key, None)
+
+
+def test_chat_idempotency_deduplicates_retries(monkeypatch):
+    calls = {"run": 0, "add_message": 0}
+
+    class CountingOrchestrator(FakeOrchestrator):
+        async def run(self, req):
+            calls["run"] += 1
+            return await super().run(req)
+
+    class CountingMemory(FakeMemory):
+        def __init__(self):
+            self._redis = FakeIdempRedis()
+
+        async def add_message(self, *args, **kwargs):
+            calls["add_message"] += 1
+            return None
+
+    mem = CountingMemory()
+    monkeypatch.setattr(main, "_orchestrator", CountingOrchestrator())
+    monkeypatch.setattr(main, "_memory", mem)
+    client = TestClient(main.app)
+
+    payload = {"message": "我要退款", "user_id": "u1", "client_msg_id": "msg-001"}
+    r1 = client.post("/chat", json=payload)
+    r2 = client.post("/chat", json=payload)
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.json() == r2.json()
+    assert calls["run"] == 1
+    assert calls["add_message"] == 2  # 仅首次写入 user + assistant
+
+    # 模拟正在处理中的重复提交 → 409
+    mem._redis.store["idemp:chat:u1:msg-busy"] = "PROCESSING"
+    r_busy = client.post("/chat", json={"message": "我要退款", "user_id": "u1", "client_msg_id": "msg-busy"})
+    assert r_busy.status_code == 409

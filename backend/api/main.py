@@ -20,10 +20,12 @@ if _ROOT not in sys.path:
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Response, UploadFile, File
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
+
+from api.security import make_rate_limiter, verify_admin_key
 
 load_dotenv()
 
@@ -49,6 +51,13 @@ _tool_manager = None
 _monitor      = None
 _evaluator    = None
 _skill_manager = None
+_eval_lock    = asyncio.Lock()
+
+_chat_rate_limiter = make_rate_limiter(
+    lambda: getattr(_memory, "_redis", None),
+    limit=int(os.getenv("CHAT_RATE_LIMIT", "20")),
+    window_s=int(os.getenv("CHAT_RATE_WINDOW_S", "60")),
+)
 
 def _anthropic_cfg() -> Dict[str, Any]:
     key = os.getenv("ANTHROPIC_API_KEY", "")
@@ -168,6 +177,8 @@ async def lifespan(app: FastAPI):
         prometheus_port=prom_port,
     )
     _orchestrator.set_metrics_hook(_monitor.record_request)
+    from core.llm_utils import register_usage_hook
+    register_usage_hook(_monitor.record_llm_usage)
     await _monitor.start()
 
     # 评测器
@@ -217,9 +228,10 @@ app.add_middleware(
 
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
-    message:     str
-    user_id:     str = "anonymous"
-    conv_id:     Optional[str] = None
+    message:       str = Field(..., min_length=1, max_length=2000)
+    user_id:       str = "anonymous"
+    conv_id:       Optional[str] = None
+    client_msg_id: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -269,7 +281,7 @@ async def skills_summary():
     return _skill_manager.summary()
 
 
-@app.post("/skills/reload", tags=["Skills"])
+@app.post("/skills/reload", tags=["Skills"], dependencies=[Depends(verify_admin_key)])
 async def reload_skills():
     """运行时重新扫描 Skill 目录，不需要重启服务。"""
     if _skill_manager is None:
@@ -280,75 +292,111 @@ async def reload_skills():
     return _skill_manager.summary()
 
 
-@app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(_chat_rate_limiter)])
+async def chat(
+    req: ChatRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     """
     主对话接口。完整流程：
-      记忆读取 → 意图识别 → Agent 路由 → 执行 → 记忆写入
+      幂等检查 → 记忆读取 → 意图识别 → Agent 路由 → 执行 → 记忆写入
     """
     if _orchestrator is None or _memory is None:
         raise HTTPException(503, "服务未就绪")
+
+    # 0. 请求幂等检查（支持 body.client_msg_id 或 Header Idempotency-Key）
+    idem_id = (req.client_msg_id or idempotency_key or "").strip()
+    redis_client = getattr(_memory, "_redis", None)
+    idem_redis_key = f"idemp:chat:{req.user_id}:{idem_id}" if (idem_id and redis_client is not None) else None
+    if idem_redis_key:
+        try:
+            acquired = await redis_client.set(idem_redis_key, "PROCESSING", nx=True, ex=60)
+            if not acquired:
+                cached_raw = await redis_client.get(idem_redis_key)
+                if cached_raw == "PROCESSING":
+                    raise HTTPException(409, "相同请求正在处理中，请勿重复提交")
+                if cached_raw:
+                    return ChatResponse.model_validate_json(cached_raw)
+        except HTTPException:
+            raise
+        except Exception as ex:
+            logger.warning(f"幂等检查异常，降级放行: {ex}")
+            idem_redis_key = None
 
     from agents.agent_orchestrator import Request as OrcReq
     from memory.conversation_memory import MsgRole
 
     conv_id = req.conv_id or str(uuid.uuid4())
 
-    # 1. 读取记忆上下文
-    mem_ctx = await _memory.get_context(req.user_id, conv_id, query=req.message)
+    try:
+        # 1. 读取记忆上下文
+        mem_ctx = await _memory.get_context(req.user_id, conv_id, query=req.message)
 
-    # 2. 构建编排请求（含对话历史，用于意图识别上下文）
-    history = [
-        {"role": m.role.value, "content": m.content}
-        for m in mem_ctx.recent_messages[-5:]
-    ] if mem_ctx.recent_messages else None
+        # 2. 构建编排请求（含对话历史，用于意图识别上下文）
+        history = [
+            {"role": m.role.value, "content": m.content}
+            for m in mem_ctx.recent_messages[-5:]
+        ] if mem_ctx.recent_messages else None
 
-    intent_result = await _orchestrator.recognize_intent(req.message, history=history)
-    full_context = mem_ctx.to_prompt_text()
+        intent_result = await _orchestrator.recognize_intent(req.message, history=history)
+        full_context = mem_ctx.to_prompt_text()
 
-    orch_req = OrcReq(
-        message=req.message,
-        user_id=req.user_id,
-        conv_id=conv_id,
-        context=full_context,
-        history=history,
-        entities=intent_result.entities,
-        intent=intent_result.intent,
-        intent_group=intent_result.intent_group,
-        urgency=intent_result.urgency,
-        intent_confidence=intent_result.confidence,
-    )
+        orch_req = OrcReq(
+            message=req.message,
+            user_id=req.user_id,
+            conv_id=conv_id,
+            context=full_context,
+            history=history,
+            entities=intent_result.entities,
+            intent=intent_result.intent,
+            intent_group=intent_result.intent_group,
+            urgency=intent_result.urgency,
+            intent_confidence=intent_result.confidence,
+        )
 
-    # 3. 执行
-    result = await _orchestrator.run(orch_req)
+        # 3. 执行
+        result = await _orchestrator.run(orch_req)
 
-    # 4. 写入记忆
-    await _memory.add_message(req.user_id, conv_id, MsgRole.USER, req.message)
-    await _memory.add_message(req.user_id, conv_id, MsgRole.ASSISTANT, result.response)
+        # 4. 写入记忆
+        await _memory.add_message(req.user_id, conv_id, MsgRole.USER, req.message)
+        await _memory.add_message(req.user_id, conv_id, MsgRole.ASSISTANT, result.response)
 
-    # 5. 异步更新用户画像（不阻塞响应）
-    asyncio.create_task(_memory.update_profile(req.user_id, conv_id))
+        # 5. 异步更新用户画像（不阻塞响应）
+        asyncio.create_task(_memory.update_profile(req.user_id, conv_id))
 
-    return ChatResponse(
-        conv_id=conv_id,
-        request_id=result.request_id,
-        response=result.response,
-        intent=result.intent.value if result.intent else "other",
-        intent_group=intent_result.intent_group,
-        agent_type=result.agent_type.value,
-        agent_types=[agent_type.value for agent_type in result.agent_types],
-        primary_agent=result.primary_agent.value if result.primary_agent else result.agent_type.value,
-        supporting_agents=[agent_type.value for agent_type in result.supporting_agents],
-        tools_used=result.tools_used,
-        routing_reason=result.routing_reason,
-        routing_confidence=result.routing_confidence,
-        escalated=result.escalated,
-        latency_ms=round(result.latency_ms, 1),
-        knowledge_used="search_knowledge_base" in result.tools_used,
-        entities=intent_result.entities,
-        intent_confidence=round(intent_result.confidence, 4),
-        intent_source_scores=intent_result.source_scores,
-    )
+        response = ChatResponse(
+            conv_id=conv_id,
+            request_id=result.request_id,
+            response=result.response,
+            intent=result.intent.value if result.intent else "other",
+            intent_group=intent_result.intent_group,
+            agent_type=result.agent_type.value,
+            agent_types=[agent_type.value for agent_type in result.agent_types],
+            primary_agent=result.primary_agent.value if result.primary_agent else result.agent_type.value,
+            supporting_agents=[agent_type.value for agent_type in result.supporting_agents],
+            tools_used=result.tools_used,
+            routing_reason=result.routing_reason,
+            routing_confidence=result.routing_confidence,
+            escalated=result.escalated,
+            latency_ms=round(result.latency_ms, 1),
+            knowledge_used="search_knowledge_base" in result.tools_used,
+            entities=intent_result.entities,
+            intent_confidence=round(intent_result.confidence, 4),
+            intent_source_scores=intent_result.source_scores,
+        )
+        if idem_redis_key and redis_client is not None:
+            try:
+                await redis_client.set(idem_redis_key, response.model_dump_json(), ex=300)
+            except Exception as ex:
+                logger.warning(f"写入幂等结果失败: {ex}")
+        return response
+    except Exception:
+        if idem_redis_key and redis_client is not None:
+            try:
+                await redis_client.delete(idem_redis_key)
+            except Exception:
+                pass
+        raise
 
 
 async def _build_knowledge_context(message: str, intent=None, top_k: int = 3) -> tuple[str, bool]:
@@ -494,7 +542,7 @@ class EvalRunInput(BaseModel):
     dialog_cases: Optional[List[EvalDialogInput]] = None
 
 
-@app.post("/knowledge/add", tags=["知识库"])
+@app.post("/knowledge/add", tags=["知识库"], dependencies=[Depends(verify_admin_key)])
 async def add_knowledge(body: BatchDocInput):
     """
     批量导入文档到知识库。
@@ -520,7 +568,7 @@ async def add_knowledge(body: BatchDocInput):
     return {"message": f"成功导入 {count} 个文档片段", "added_chunks": count, "total_chunks": total}
 
 
-@app.post("/knowledge/upload", tags=["知识库"])
+@app.post("/knowledge/upload", tags=["知识库"], dependencies=[Depends(verify_admin_key)])
 async def upload_knowledge(file: UploadFile = File(...)):
     """
     上传文件导入知识库。
@@ -575,55 +623,59 @@ async def knowledge_stats():
     return {"total_chunks": await kb.doc_count_async()}
 
 
-@app.post("/eval/run")
+@app.post("/eval/run", dependencies=[Depends(verify_admin_key)])
 async def run_eval(body: Optional[EvalRunInput] = None):
     """运行内置评测用例，返回评测报告。"""
     if _evaluator is None:
         raise HTTPException(503, "服务未就绪")
-    from evaluation.evaluator import DEFAULT_DIALOG_CASES, DEFAULT_INTENT_CASES, IntentTestCase
+    if _eval_lock.locked():
+        raise HTTPException(429, "已有评测任务正在运行，请稍后再试")
 
-    if body and body.intent_cases is not None:
-        intent_cases = [
-            IntentTestCase(
-                message=c.message,
-                expected_intent=c.expected_intent,
-                context=c.context,
-            )
-            for c in body.intent_cases
-        ]
-    else:
-        intent_cases = DEFAULT_INTENT_CASES
+    async with _eval_lock:
+        from evaluation.evaluator import DEFAULT_DIALOG_CASES, DEFAULT_INTENT_CASES, IntentTestCase
 
-    if body and body.dialog_cases is not None:
-        dialog_cases = [
-            c.model_dump(exclude_none=True)
-            for c in body.dialog_cases
-        ]
-    else:
-        dialog_cases = DEFAULT_DIALOG_CASES
+        if body and body.intent_cases is not None:
+            intent_cases = [
+                IntentTestCase(
+                    message=c.message,
+                    expected_intent=c.expected_intent,
+                    context=c.context,
+                )
+                for c in body.intent_cases
+            ]
+        else:
+            intent_cases = DEFAULT_INTENT_CASES
 
-    report = await _evaluator.run(
-        intent_cases=intent_cases,
-        dialog_cases=dialog_cases,
-    )
-    return {
-        "pass_rate":       report.pass_rate,
-        "total":           report.total,
-        "passed":          report.passed,
-        "avg_scores":      report.avg_scores,
-        "regressions":     report.regressions,
-        "recommendations": report.recommendations,
-        "results": [
-            {
-                "test_id": r.test_id,
-                "passed": r.passed,
-                "scores": r.scores,
-                "detail": r.detail,
-                "metadata": r.metadata,
-            }
-            for r in report.results
-        ],
-    }
+        if body and body.dialog_cases is not None:
+            dialog_cases = [
+                c.model_dump(exclude_none=True)
+                for c in body.dialog_cases
+            ]
+        else:
+            dialog_cases = DEFAULT_DIALOG_CASES
+
+        report = await _evaluator.run(
+            intent_cases=intent_cases,
+            dialog_cases=dialog_cases,
+        )
+        return {
+            "pass_rate":       report.pass_rate,
+            "total":           report.total,
+            "passed":          report.passed,
+            "avg_scores":      report.avg_scores,
+            "regressions":     report.regressions,
+            "recommendations": report.recommendations,
+            "results": [
+                {
+                    "test_id": r.test_id,
+                    "passed": r.passed,
+                    "scores": r.scores,
+                    "detail": r.detail,
+                    "metadata": r.metadata,
+                }
+                for r in report.results
+            ],
+        }
 
 
 # ── 交互式 CLI ────────────────────────────────────────────────────────────────

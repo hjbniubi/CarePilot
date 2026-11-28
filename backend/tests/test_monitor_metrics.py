@@ -191,3 +191,51 @@ def test_agent_stats_routing_score_boundaries():
 
     perfect.monitor_penalty = 0.9
     assert perfect.routing_score() == pytest.approx(0.1)
+
+
+def test_llm_token_and_cost_monitoring():
+    """验证分阶段 Token 统计、费用换算、Prometheus 指标及 /monitor 摘要。"""
+    from types import SimpleNamespace
+    from core.llm_utils import (
+        clear_usage_hooks,
+        get_llm_usage_summary,
+        record_llm_usage,
+        register_usage_hook,
+        reset_llm_usage,
+    )
+
+    reset_llm_usage()
+    clear_usage_hooks()
+    reg = CollectorRegistry()
+    monitor = PerformanceMonitor(FakeOrchestrator(), FakeToolManager(), registry=reg)
+    register_usage_hook(monitor.record_llm_usage)
+
+    try:
+        record_llm_usage("intent", "deepseek-chat", SimpleNamespace(input_tokens=1000, output_tokens=100))
+        record_llm_usage("rag_rerank", "deepseek-chat", {"input_tokens": 2000, "output_tokens": 50})
+
+        summary = monitor.summary()["token_usage"]
+        assert summary["total_calls"] == 2
+        assert summary["total_input_tokens"] == 3000
+        assert summary["total_output_tokens"] == 150
+        assert summary["total_cost_usd"] > 0
+        assert set(summary["by_stage"].keys()) == {"intent", "rag_rerank"}
+
+        assert _sample(
+            reg,
+            "carepilot_llm_tokens_total",
+            {"stage": "intent", "model": "deepseek-chat", "direction": "input"},
+        ) == 1000
+        assert _sample(
+            reg,
+            "carepilot_llm_tokens_total",
+            {"stage": "rag_rerank", "model": "deepseek-chat", "direction": "output"},
+        ) == 50
+        assert _sample(
+            reg,
+            "carepilot_llm_cost_usd_total",
+            {"stage": "intent", "model": "deepseek-chat"},
+        ) > 0
+    finally:
+        clear_usage_hooks()
+        reset_llm_usage()

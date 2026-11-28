@@ -300,6 +300,8 @@ class MCPToolManager:
                 model=self._model, max_tokens=1024, temperature=0.3,
                 messages=[{"role": "user", "content": prompt}],
             )
+            from core.llm_utils import record_llm_usage
+            record_llm_usage("rag_rewrite", self._model, getattr(resp, "usage", None))
             raw = extract_text_content(resp.content)
             s, e = raw.find("["), raw.rfind("]") + 1
             queries = json.loads(raw[s:e])
@@ -379,6 +381,8 @@ class MCPToolManager:
                 model=self._model, max_tokens=1024, temperature=0.0,
                 messages=[{"role": "user", "content": prompt}],
             )
+            from core.llm_utils import record_llm_usage
+            record_llm_usage("rag_rerank", self._model, getattr(resp, "usage", None))
             raw = extract_text_content(resp.content)
             s, e = raw.find("["), raw.rfind("]") + 1
             order: List[int] = json.loads(raw[s:e])
