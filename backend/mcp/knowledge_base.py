@@ -73,7 +73,8 @@ class KnowledgeBase:
                 embedding_function.get_config()["model_name"],
             )
 
-        name = collection_name or os.getenv("KB_COLLECTION", self.COLLECTION_NAME)
+        default_collection = "knowledge_base_zh" if backend == "zh" else self.COLLECTION_NAME
+        name = collection_name or os.getenv("KB_COLLECTION", "").strip() or default_collection
         self._collection = self._client.get_or_create_collection(
             name=name,
             embedding_function=embedding_function,

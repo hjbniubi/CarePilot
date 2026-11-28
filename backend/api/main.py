@@ -63,9 +63,14 @@ def _anthropic_cfg() -> Dict[str, Any]:
     key = os.getenv("ANTHROPIC_API_KEY", "")
     if not key:
         raise RuntimeError("未设置 ANTHROPIC_API_KEY")
+    default_model = os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022").strip()
+    main_model = os.getenv("MAIN_MODEL", "").strip() or default_model
+    fast_model = os.getenv("FAST_MODEL", "").strip() or main_model
     cfg: Dict[str, Any] = {
-        "api_key":  key,
-        "model":    os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022").strip(),
+        "api_key":    key,
+        "model":      main_model,
+        "main_model": main_model,
+        "fast_model": fast_model,
     }
     base_url = os.getenv("ANTHROPIC_BASE_URL", "").strip()
     if base_url:
@@ -89,13 +94,15 @@ async def lifespan(app: FastAPI):
     from core.skill_loader import SkillManager
 
     cfg = _anthropic_cfg()
-    logger.info(f"模型: {cfg['model']}  base_url: {cfg.get('base_url', '(官方)')}")
+    logger.info(
+        f"主模型: {cfg['main_model']}  轻量模型: {cfg['fast_model']}  base_url: {cfg.get('base_url', '(官方)')}"
+    )
 
-    # 意图识别器（Orchestrator 内部也会创建，这里单独暴露给 Evaluator）
+    # 意图识别器（轻量模型，Orchestrator 与 Evaluator 共享同一个实例）
     recognizer = IntentRecognizer(
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
-        model=cfg["model"],
+        model=cfg["fast_model"],
     )
 
     # Skills：启动时从目录加载业务能力说明，并在 Agent 调用 LLM 时动态注入。
@@ -106,15 +113,17 @@ async def lifespan(app: FastAPI):
     )
     _skill_manager.load()
 
-    # Agent 编排器
+    # Agent 编排器（主回答使用 main_model，复用 recognizer）
     _orchestrator = AgentOrchestrator(
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
-        model=cfg["model"],
+        model=cfg["main_model"],
         skill_manager=_skill_manager,
+        intent_recognizer=recognizer,
+        fast_model=cfg["fast_model"],
     )
 
-    # 记忆管理器（Redis 工作记忆 + ChromaDB 情景记忆/用户画像）
+    # 记忆管理器（摘要压缩与画像提炼使用 fast_model）
     _memory = MemoryManager(
         redis_url=os.getenv("REDIS_URL", "redis://redis:6379/0"),
         chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
@@ -122,14 +131,14 @@ async def lifespan(app: FastAPI):
         chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/app/data/chroma"),
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
-        model=cfg["model"],
+        model=cfg["fast_model"],
     )
 
-    # MCP 工具管理器 + RAG 知识库（基于 ChromaDB 的真实检索）
+    # MCP 工具管理器（查询改写与重排使用 fast_model）+ RAG 知识库
     _tool_manager = MCPToolManager(
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
-        model=cfg["model"],
+        model=cfg["fast_model"],
     )
     kb = KnowledgeBase(
         chroma_host=os.getenv("CHROMA_HOST", "chromadb"),

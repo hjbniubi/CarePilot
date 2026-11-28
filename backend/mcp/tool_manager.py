@@ -134,12 +134,22 @@ class MCPToolManager:
       用户查询 → 查询改写（多角度子查询）→ 并行召回 → 结果重排 → 返回 Top-K
     """
 
-    def __init__(self, api_key: str, base_url: Optional[str] = None, model: str = "claude-3-5-sonnet-20241022"):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: Optional[str] = None,
+        model: str = "claude-3-5-sonnet-20241022",
+        reranker: Optional[Any] = None,
+    ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
         self._client = AsyncAnthropic(**kwargs)
         self._model  = model
+        if reranker is None:
+            from mcp.reranker import build_reranker
+            reranker = build_reranker()
+        self._reranker = reranker
         self._tools: Dict[str, Tool] = {}
         self._cache: Dict[str, tuple] = {}   # key → (result, expire_at, reranked)
 
@@ -356,13 +366,19 @@ class MCPToolManager:
 
     async def _rerank(self, query: str, items: List[Any], top_k: int) -> List[Any]:
         """
-        用 LLM 对召回结果重新打分排序。
+        对召回结果重新打分排序。
 
-        解决问题：向量检索的相似度分数不等于"对用户有用"，
-        LLM 能理解语义相关性，重排后 Top-K 质量显著提升。
+        优先使用可插拔重排器（Cross-Encoder / Rerank API）；未配置时回退到 LLM Listwise 重排。
         """
         if len(items) <= top_k:
             return items
+
+        if self._reranker is not None:
+            try:
+                return await self._reranker.rerank(query, items, top_k)
+            except Exception as ex:
+                logger.warning(f"外部重排器失败，返回原始顺序: {ex}")
+                return items[:top_k]
 
         # 将结果序列化为文本供 LLM 评分
         items_text = "\n".join(f"{i}. {json.dumps(item, ensure_ascii=False)[:200]}"
