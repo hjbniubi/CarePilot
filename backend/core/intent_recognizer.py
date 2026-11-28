@@ -17,11 +17,11 @@ import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from anthropic import AsyncAnthropic
 
-from core.llm_utils import extract_text_content
+from core.llm_utils import extract_text_content, record_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +137,17 @@ def _cosine(a: List[float], b: List[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
+@dataclass(frozen=True)
+class IntentConfig:
+    """意图识别消融配置；默认值与线上原行为完全一致。"""
+    weights: Tuple[float, float, float] = (0.7, 0.2, 0.1)  # (llm, embedding, pattern)
+    use_embedding: bool = True
+    use_pattern: bool = True
+    use_few_shot: bool = True
+    pattern_refine: bool = True
+    threshold: float = 0.5
+
+
 class IntentRecognizer:
     """
     端到端意图识别器。
@@ -151,16 +162,18 @@ class IntentRecognizer:
         base_url: Optional[str] = None,
         model: str = "claude-3-5-sonnet-20241022",
         confidence_threshold: float = 0.5,
+        config: Optional[IntentConfig] = None,
     ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
         self.client    = AsyncAnthropic(**kwargs)
         self.model     = model
-        self.threshold = confidence_threshold
+        self.config    = config or IntentConfig(threshold=confidence_threshold)
+        self.threshold = self.config.threshold
         # 本地字符 n-gram 向量始终可用；如果未来客户端暴露 embeddings 资源，
         # _embed_text 会优先尝试远端向量，否则自动回退本地向量。
-        self._embedding_enabled = True
+        self._embedding_enabled = self.config.use_embedding
 
         self._tpl_embeddings: Dict[IntentCategory, List[List[float]]] = {}
         self._cache: Dict[str, IntentResult] = {}
@@ -173,14 +186,17 @@ class IntentRecognizer:
         self,
         message: str,
         history: Optional[List[Dict[str, str]]] = None,
+        *,
+        inject_llm_failure: bool = False,
     ) -> IntentResult:
         """
         识别用户意图。
 
         history 格式：[{"role": "user"/"assistant", "content": "..."}]
+        inject_llm_failure=True 时跳过真实 LLM 调用并模拟失败，供消融实验测降级可用率。
         """
         key = self._cache_key(message, history)
-        if key in self._cache:
+        if not inject_llm_failure and key in self._cache:
             self.cache_hits += 1
             return self._cache[key]
         self.cache_misses += 1
@@ -188,14 +204,34 @@ class IntentRecognizer:
         t0 = time.monotonic()
 
         # LLM 和 Embedding 并行（Embedding 不可用时跳过）
-        llm_task = asyncio.create_task(self._llm_recognize(message, history))
-        emb_task = asyncio.create_task(self._embedding_recognize(message)) if self._embedding_enabled else None
-        pat      = self._pattern_recognize(message)
+        w_llm, w_emb, w_pat = self.config.weights
+        use_llm = w_llm > 0
+        use_emb = self._embedding_enabled and w_emb > 0
 
-        if emb_task:
-            llm, emb = await asyncio.gather(llm_task, emb_task)
+        if inject_llm_failure:
+            llm_task = None
+            llm = {"intent": IntentCategory.OTHER, "confidence": 0.0, "reasoning": "注入故障", "failed": True}
+        elif use_llm:
+            llm_task = asyncio.create_task(self._llm_recognize(message, history))
         else:
+            llm_task = None
+            llm = {"intent": IntentCategory.OTHER, "confidence": 0.0, "reasoning": "LLM 关闭"}
+
+        emb_task = asyncio.create_task(self._embedding_recognize(message)) if use_emb else None
+        pat = (
+            self._pattern_recognize(message)
+            if (self.config.use_pattern and w_pat > 0)
+            else {"intent": IntentCategory.OTHER, "confidence": 0.0}
+        )
+
+        if llm_task and emb_task:
+            llm, emb = await asyncio.gather(llm_task, emb_task)
+        elif llm_task:
             llm = await llm_task
+            emb = {"intent": IntentCategory.OTHER, "confidence": 0.0}
+        elif emb_task:
+            emb = await emb_task
+        else:
             emb = {"intent": IntentCategory.OTHER, "confidence": 0.0}
 
         intent, confidence, source_scores = self._vote(llm, emb, pat)
@@ -238,12 +274,14 @@ class IntentRecognizer:
     ) -> Dict[str, Any]:
         """策略 1：LLM 语义理解（Few-shot + 上下文）。"""
         message = self._clean_text(message)
-        # 构建 Few-shot 示例
-        examples = "\n".join(
-            f'  消息: "{t}" → 意图: {cat.value}'
-            for cat, tpls in _TEMPLATES.items()
-            for t in tpls[:1]  # 每类取 1 条，控制 prompt 长度
-        )
+        # 构建 Few-shot 示例（支持消融实验关闭）
+        examples = ""
+        if self.config.use_few_shot:
+            examples = "\n".join(
+                f'  消息: "{t}" → 意图: {cat.value}'
+                for cat, tpls in _TEMPLATES.items()
+                for t in tpls[:1]  # 每类取 1 条，控制 prompt 长度
+            )
         # 最近 3 轮对话上下文
         ctx = ""
         if history:
@@ -272,6 +310,7 @@ class IntentRecognizer:
                 temperature=0.1,
                 messages=[{"role": "user", "content": prompt}],
             )
+            record_llm_usage("intent", self.model, getattr(resp, "usage", None))
             raw = extract_text_content(resp.content)
             s, e = raw.find("{"), raw.rfind("}") + 1
             data = json.loads(raw[s:e])
@@ -349,12 +388,19 @@ class IntentRecognizer:
                 return pat["intent"], source_scores["pattern"], source_scores
             return IntentCategory.OTHER, 0.0, source_scores
 
+        w_llm, w_emb, w_pat = self.config.weights
         if self._embedding_enabled:
-            weights = [(llm, 0.7), (emb, 0.2), (pat, 0.1)]
+            weights = [(llm, w_llm), (emb, w_emb), (pat, w_pat)]
         else:
-            weights = [(llm, 0.85), (pat, 0.15)]
+            total_non_emb = w_llm + w_pat
+            if total_non_emb > 0:
+                weights = [(llm, w_llm / total_non_emb), (pat, w_pat / total_non_emb)]
+            else:
+                weights = [(llm, 0.85), (pat, 0.15)]
         scores: Dict[IntentCategory, float] = {}
         for result, w in weights:
+            if w <= 0:
+                continue
             cat  = result.get("intent", IntentCategory.OTHER)
             conf = result.get("confidence", 0.0)
             scores[cat] = scores.get(cat, 0.0) + w * conf
@@ -363,7 +409,13 @@ class IntentRecognizer:
         best_score = scores[best]
         pat_intent = pat.get("intent", IntentCategory.OTHER)
         pat_conf = float(pat.get("confidence", 0.0) or 0.0)
-        if best in _GENERIC_INTENTS and pat_intent in _SPECIFIC_INTENTS and pat_conf >= 0.5 and best_score < 0.8:
+        if (
+            self.config.pattern_refine
+            and best in _GENERIC_INTENTS
+            and pat_intent in _SPECIFIC_INTENTS
+            and pat_conf >= 0.5
+            and best_score < 0.8
+        ):
             source_scores["refined_by_pattern"] = pat_conf
             return pat_intent, max(best_score, pat_conf), source_scores
         if best_score < self.threshold:

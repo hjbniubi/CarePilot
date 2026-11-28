@@ -668,12 +668,14 @@ class AgentOrchestrator:
         rag_tool_manager: Optional[Any] = None,
         intent_recognizer: Optional[IntentRecognizer] = None,
         fast_model: Optional[str] = None,
+        router_mode: str = "intent_parallel",
     ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
         client = AsyncAnthropic(**kwargs)
 
+        self._router_mode = router_mode
         self._intent_recognizer = intent_recognizer or IntentRecognizer(
             api_key=api_key, base_url=base_url, model=fast_model or model
         )
@@ -915,6 +917,15 @@ class AgentOrchestrator:
         先处理紧急/转人工，再用领域分数决定主 Agent 和辅助 Agent。
         这样可以表达“主处理 + 辅助诊断”，避免关键词命中后无主次地拼接。
         """
+        router_mode = getattr(self, "_router_mode", "intent_parallel")
+        if router_mode == "single":
+            return RoutingDecision(
+                primary_agent=AgentType.GENERAL,
+                supporting_agents=[],
+                reason="消融模式 single：统一路由至 GeneralAgent",
+                confidence=1.0,
+            )
+
         if req.urgency == UrgencyLevel.CRITICAL:
             return RoutingDecision(
                 primary_agent=AgentType.ESCALATION,
@@ -960,6 +971,9 @@ class AgentOrchestrator:
                 and score >= 0.45
                 and score >= primary_score * 0.55
             ]
+
+        if router_mode == "intent":
+            supporting_agents = []
 
         reason = self._routing_reason(req, available_scores, primary_agent, supporting_agents)
         return RoutingDecision(

@@ -152,3 +152,24 @@ def test_chat_idempotency_deduplicates_retries(monkeypatch):
     mem._redis.store["idemp:chat:u1:msg-busy"] = "PROCESSING"
     r_busy = client.post("/chat", json={"message": "我要退款", "user_id": "u1", "client_msg_id": "msg-busy"})
     assert r_busy.status_code == 409
+
+
+def test_chat_stream_sse_event_order(monkeypatch):
+    monkeypatch.setattr(main, "_orchestrator", FakeOrchestrator())
+    monkeypatch.setattr(main, "_memory", FakeMemory())
+    client = TestClient(main.app)
+
+    resp = client.post("/chat/stream", json={"message": "我要退款", "user_id": "u1"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+
+    events = [
+        line.split(":", 1)[1].strip()
+        for line in resp.text.splitlines()
+        if line.startswith("event:")
+    ]
+    assert events[0] == "intent"
+    assert events[1] == "tool"
+    assert "delta" in events
+    assert events[-1] == "done"
+    assert "可以退款" in resp.text

@@ -175,28 +175,68 @@ class KnowledgeBase:
 
     # ── 内部方法 ──────────────────────────────────────────────────────────────
 
-    def _chunk_text(self, text: str, chunk_size: int = 500) -> List[str]:
-        """将长文本按 chunk_size 切片，保留语义完整性（按句号/换行切分）。"""
+    def _chunk_text(self, text: str, chunk_size: int = 500, overlap: int = 80) -> List[str]:
+        """
+        将长文本按 chunk_size 切片，保留语义完整性（按句号/换行切分）与滑动窗口重叠（overlap）。
+        对无句号的超长文本做安全硬切，防止单块过大或死循环。
+        """
+        text = (text or "").strip()
+        if not text:
+            return []
         if len(text) <= chunk_size:
-            return [text] if text.strip() else []
+            return [text]
 
-        chunks = []
-        current = ""
-        # 按句子切分
-        sentences = text.replace("\n", "。").split("。")
-        for sent in sentences:
-            sent = sent.strip()
-            if not sent:
-                continue
-            if len(current) + len(sent) + 1 > chunk_size:
-                if current:
-                    chunks.append(current)
-                current = sent
+        overlap = max(0, min(overlap, chunk_size // 2))
+        raw_sentences = [s.strip() for s in text.replace("\n", "。").split("。") if s.strip()]
+
+        # 拆解超长单句（无句号纯长串）
+        sentences: List[str] = []
+        step = max(1, chunk_size - overlap)
+        for sent in raw_sentences:
+            if len(sent) <= chunk_size:
+                sentences.append(sent)
             else:
-                current = f"{current}。{sent}" if current else sent
+                for i in range(0, len(sent), step):
+                    part = sent[i:i + chunk_size]
+                    if part:
+                        sentences.append(part)
+                    if i + chunk_size >= len(sent):
+                        break
 
-        if current:
-            chunks.append(current)
+        chunks: List[str] = []
+        current_sents: List[str] = []
+        current_len = 0
+
+        for sent in sentences:
+            add_len = len(sent) + (1 if current_sents else 0)
+            if current_sents and current_len + add_len > chunk_size:
+                chunks.append("。".join(current_sents))
+                # 保留末尾若干句作为滑动窗口 overlap
+                overlap_sents: List[str] = []
+                overlap_len = 0
+                if overlap > 0:
+                    for prev in reversed(current_sents):
+                        extra = len(prev) + (1 if overlap_sents else 0)
+                        if overlap_len + extra <= overlap:
+                            overlap_sents.insert(0, prev)
+                            overlap_len += extra
+                        else:
+                            if not overlap_sents:
+                                tail = prev[-overlap:]
+                                overlap_sents.insert(0, tail)
+                                overlap_len = len(tail)
+                            break
+                if overlap_sents and len("。".join(overlap_sents)) + len(sent) + 1 <= chunk_size:
+                    current_sents = overlap_sents + [sent]
+                else:
+                    current_sents = [sent]
+                current_len = len("。".join(current_sents))
+            else:
+                current_sents.append(sent)
+                current_len += add_len
+
+        if current_sents:
+            chunks.append("。".join(current_sents))
 
         return chunks
 

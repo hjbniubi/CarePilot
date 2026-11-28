@@ -22,6 +22,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 
@@ -406,6 +407,83 @@ async def chat(
             except Exception:
                 pass
         raise
+
+
+def _sse_event(event: str, data: Dict[str, Any]) -> str:
+    import json as _json
+    return f"event: {event}\ndata: {_json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/chat/stream", dependencies=[Depends(_chat_rate_limiter)])
+async def chat_stream(req: ChatRequest):
+    """
+    SSE 流式对话接口：依次推送 intent → tool → delta(分块文本) → done 事件。
+    """
+    if _orchestrator is None or _memory is None:
+        raise HTTPException(503, "服务未就绪")
+
+    async def event_generator():
+        from agents.agent_orchestrator import Request as OrcReq
+        from memory.conversation_memory import MsgRole
+
+        conv_id = req.conv_id or str(uuid.uuid4())
+        try:
+            mem_ctx = await _memory.get_context(req.user_id, conv_id, query=req.message)
+            history = [
+                {"role": m.role.value, "content": m.content}
+                for m in mem_ctx.recent_messages[-5:]
+            ] if mem_ctx.recent_messages else None
+
+            intent_result = await _orchestrator.recognize_intent(req.message, history=history)
+            yield _sse_event("intent", {
+                "intent": intent_result.intent.value if intent_result.intent else "other",
+                "intent_group": intent_result.intent_group,
+                "confidence": round(intent_result.confidence, 4),
+                "entities": intent_result.entities,
+            })
+
+            orch_req = OrcReq(
+                message=req.message,
+                user_id=req.user_id,
+                conv_id=conv_id,
+                context=mem_ctx.to_prompt_text(),
+                history=history,
+                entities=intent_result.entities,
+                intent=intent_result.intent,
+                intent_group=intent_result.intent_group,
+                urgency=intent_result.urgency,
+                intent_confidence=intent_result.confidence,
+            )
+            result = await _orchestrator.run(orch_req)
+
+            yield _sse_event("tool", {
+                "agent_type": result.agent_type.value,
+                "tools_used": result.tools_used,
+                "knowledge_used": "search_knowledge_base" in result.tools_used,
+            })
+
+            # 分块推送回复内容，实现打字机流式体验
+            text = result.response or ""
+            chunk_size = 24
+            for i in range(0, len(text), chunk_size):
+                yield _sse_event("delta", {"text": text[i:i + chunk_size]})
+
+            await _memory.add_message(req.user_id, conv_id, MsgRole.USER, req.message)
+            await _memory.add_message(req.user_id, conv_id, MsgRole.ASSISTANT, text)
+            asyncio.create_task(_memory.update_profile(req.user_id, conv_id))
+
+            yield _sse_event("done", {
+                "conv_id": conv_id,
+                "request_id": result.request_id,
+                "agent_type": result.agent_type.value,
+                "escalated": result.escalated,
+                "latency_ms": round(result.latency_ms, 1),
+            })
+        except Exception as ex:
+            logger.error(f"SSE 流式对话异常: {ex}")
+            yield _sse_event("error", {"message": str(ex)})
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 async def _build_knowledge_context(message: str, intent=None, top_k: int = 3) -> tuple[str, bool]:

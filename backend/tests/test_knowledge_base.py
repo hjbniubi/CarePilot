@@ -77,3 +77,22 @@ def test_zh_backend_fails_fast_without_dependency(monkeypatch, tmp_path):
             collection_name="kb_fail",
             load_defaults=False,
         )
+
+
+def test_chunk_overlap_and_long_unpunctuated_text():
+    kb = object.__new__(KnowledgeBase)
+
+    # 相邻 chunk 应存在滑动窗口重叠
+    long_text = "。".join(f"第{i:03d}句测试内容用于验证切片重叠" for i in range(60))
+    chunks = kb._chunk_text(long_text, chunk_size=200, overlap=50)
+    assert len(chunks) >= 3
+    assert all(len(c) <= 200 for c in chunks)
+    # 第一个 chunk 的最后一句应重叠出现在第二个 chunk 的前半部分
+    last_sent = chunks[0].split("。")[-1]
+    assert last_sent in chunks[1]
+
+    # 无句号纯长串应安全切分且不死循环
+    raw = "A" * 1200
+    raw_chunks = kb._chunk_text(raw, chunk_size=500, overlap=80)
+    assert len(raw_chunks) >= 3
+    assert all(len(c) <= 500 for c in raw_chunks)
